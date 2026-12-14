@@ -1,0 +1,4 @@
+fastapi==0.128.2
+psycopg[binary]>=3.2,<4
+uvicorn>=0.34,<1
+tzdata>=2025.2
