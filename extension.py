@@ -1,7 +1,6 @@
 """Inventory, contact workflow and assisted fiscal records. No third-party dependencies."""
 import datetime as dt, json, os, re, urllib.request, urllib.error
 from decimal import Decimal, ROUND_HALF_UP
-import clock
 
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS procedure_materials(procedure_id INTEGER REFERENCES procedures(id) ON DELETE CASCADE, stock_id INTEGER REFERENCES stock(id), quantity REAL NOT NULL, PRIMARY KEY(procedure_id,stock_id));
@@ -53,7 +52,7 @@ def update_stock(c,i,delta,unit,appointment,reason,Validation):
     r=c.execute('SELECT quantity,name FROM stock WHERE id=?',(i,)).fetchone()
     if not r or r['quantity']+delta < -0.0000001: raise Validation('Estoque insuficiente: '+(r['name'] if r else str(i)))
     c.execute('UPDATE stock SET quantity=? WHERE id=?',(round(max(0,r['quantity']+delta),4),i))
-    c.execute('INSERT INTO stock_movements(stock_id,appointment_id,created,delta,unit_cost,reason) VALUES(?,?,?,?,?,?)',(i,appointment,clock.now().isoformat(timespec='seconds'),delta,unit,reason))
+    c.execute('INSERT INTO stock_movements(stock_id,appointment_id,created,delta,unit_cost,reason) VALUES(?,?,?,?,?,?)',(i,appointment,dt.datetime.now().isoformat(timespec='seconds'),delta,unit,reason))
 
 def save(c,t,p,i,core,Validation,audit,today,shift_month):
     old=dict(c.execute('SELECT * FROM '+t+' WHERE id=?',(i,)).fetchone() or {}) if i else {}
@@ -99,12 +98,12 @@ def save(c,t,p,i,core,Validation,audit,today,shift_month):
     result=core(c,t,p,i)
     if t=='stock':
         new=c.execute('SELECT * FROM stock WHERE id=?',(result,)).fetchone(); delta=round(new['quantity']-old.get('quantity',0),4)
-        if delta: c.execute('INSERT INTO stock_movements(stock_id,created,delta,unit_cost,reason) VALUES(?,?,?,?,?)',(result,clock.now().isoformat(timespec='seconds'),delta,new['unit_cost'],'Ajuste manual' if old else 'Estoque inicial'))
+        if delta: c.execute('INSERT INTO stock_movements(stock_id,created,delta,unit_cost,reason) VALUES(?,?,?,?,?)',(result,dt.datetime.now().isoformat(timespec='seconds'),delta,new['unit_cost'],'Ajuste manual' if old else 'Estoque inicial'))
         recalc(c)
     return result
 
 def contacts(c):
-    now=clock.today(); ds=now.isoformat(); tomorrow=(now+dt.timedelta(days=1)).isoformat(); yesterday=(now-dt.timedelta(days=1)).isoformat(); recent=(now-dt.timedelta(days=14)).isoformat()
+    now=dt.date.today(); ds=now.isoformat(); tomorrow=(now+dt.timedelta(days=1)).isoformat(); yesterday=(now-dt.timedelta(days=1)).isoformat(); recent=(now-dt.timedelta(days=14)).isoformat()
     pats={x['id']:x for x in allrows(c,'patients')}; clinic=c.execute('SELECT clinic FROM settings').fetchone()[0]; result=[]; logged={x['event_key']:x for x in allrows(c,'contact_log')}
     def add(kind,pid,key,due,day='',time=''):
         p=pats.get(pid); phone=re.sub(r'\D','',p['phone'] or '') if p else ''
@@ -144,7 +143,7 @@ def contact_action(c,p,Validation):
     elif mode=='manual': state='reported_sent'
     elif mode=='skip': state='skipped'
     else: raise Validation('Ação inválida.')
-    c.execute('INSERT INTO contact_log(event_key,patient_id,kind,created,channel,status,provider_id) VALUES(?,?,?,?,?,?,?)',(event['key'],event['patient_id'],event['kind'],clock.now().isoformat(timespec='seconds'),mode,state,provider))
+    c.execute('INSERT INTO contact_log(event_key,patient_id,kind,created,channel,status,provider_id) VALUES(?,?,?,?,?,?,?)',(event['key'],event['patient_id'],event['kind'],dt.datetime.now().isoformat(timespec='seconds'),mode,state,provider))
 
 def fiscal_action(c,p,Validation):
     kind=p.get('kind'); action=p.get('action','create')

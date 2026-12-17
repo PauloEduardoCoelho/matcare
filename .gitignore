@@ -5,10 +5,3 @@ __pycache__/
 *.sqlite3-wal
 *.sqlite3-shm
 .env
-.env.*
-!.env.example
-.venv/
-.vercel/
-.pytest_cache/
-*.zip
-*.rar

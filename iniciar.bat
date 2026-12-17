@@ -2,8 +2,8 @@
 cd /d "%~dp0"
 where py >nul 2>nul
 if %errorlevel%==0 (
-    py -3 local_app.py
+    py -3 app.py
 ) else (
-    python local_app.py
+    python app.py
 )
 pause

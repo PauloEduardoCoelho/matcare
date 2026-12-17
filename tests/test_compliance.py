@@ -1,7 +1,6 @@
 import tempfile, unittest, datetime as dt
 from pathlib import Path
-import local_app as app
-import compliance
+import app, compliance
 class ComplianceTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.old=app.DB; app.DB=Path(self.tmp.name)/'test.sqlite3'; app.init(); self.c=app.connect(); self.day=app.today().isoformat()

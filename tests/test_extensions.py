@@ -2,8 +2,7 @@ import datetime as dt
 import tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-import local_app as app
-import extension
+import app, extension
 
 class Extensions(unittest.TestCase):
     def setUp(self):

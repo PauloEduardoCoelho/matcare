@@ -2,7 +2,7 @@ import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
-import local_app as app
+import app
 
 class CoreTests(unittest.TestCase):
     def setUp(self):
