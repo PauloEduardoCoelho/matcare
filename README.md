@@ -1,3 +1,7 @@
+# Matcare — Vercel + Neon (1.5)
+
+**Publicar, escolher ou trocar senha e compartilhar:** consulte [PUBLICACAO.md](PUBLICACAO.md). A edição online não depende de Railway. As instruções abaixo são referentes ao modo local e às funcionalidades mantidas.
+
 # Matcare 1.3 — gestão odontológica individual
 
 ERP web local para uma clínica com **uma cadeira e uma única dentista, também gestora**. Interface própria em português, responsiva, verde-petróleo, marfim e verde clínico. O projeto não depende de internet, npm, frameworks externos ou serviços de IA.

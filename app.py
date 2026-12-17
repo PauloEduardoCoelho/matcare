@@ -2,12 +2,71 @@
 import argparse, calendar, datetime as dt, hashlib, hmac, json, os, re, secrets, sqlite3, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import extension, compliance
+import extension, compliance, pgstore
+from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, parse_qs
 
 ROOT=Path(__file__).resolve().parent
 DB=Path(os.environ.get('MATCARE_DB', ROOT/'data'/'matcare.sqlite3'))
-SESSIONS={}; LOCK=threading.Lock(); SESSION_TTL=12*3600
+SESSION_TTL=12*3600
+CLOUD=os.getenv('VERCEL')=='1' or os.getenv('MATCARE_CLOUD')=='1'
+_ready=False
+_ready_lock=threading.Lock()
+
+def allowed_origins():
+    origins={x.strip().rstrip('/') for x in os.getenv('MATCARE_PUBLIC_ORIGINS','').split(',') if x.strip()}
+    if origins: return origins
+    # Restrict default access to the stable production domain, not old deployment URLs.
+    domain=(os.getenv('VERCEL_PROJECT_PRODUCTION_URL') or os.getenv('VERCEL_URL') or '').strip()
+    return {'https://'+domain} if domain else set()
+
+def access_password(): return os.getenv('MATCARE_ACCESS_PASSWORD','')
+def database_url():
+    return next((os.getenv(k) for k in ('DATABASE_URL','POSTGRES_URL','DATABASE_URL_UNPOOLED','POSTGRES_URL_NON_POOLING') if os.getenv(k)), '')
+def database_schema(): return pgstore.checked_schema(os.getenv('MATCARE_DB_SCHEMA','matcare_demo'))
+
+def checked_cloud_config():
+    if not 12<=len(access_password())<=256:
+        raise RuntimeError('Configure MATCARE_ACCESS_PASSWORD com 12 a 256 caracteres na Vercel.')
+    if not database_url(): raise RuntimeError('Conecte o Neon ao projeto e configure DATABASE_URL.')
+    database_schema()
+    if not allowed_origins() or any(not re.fullmatch(r'https://[A-Za-z0-9.-]+',o) for o in allowed_origins()):
+        raise RuntimeError('Configure MATCARE_PUBLIC_ORIGINS com o endereço HTTPS da Vercel.')
+
+def session_key(token):
+    # Rotating the Vercel access password invalidates sessions from the previous password.
+    if CLOUD: return hmac.new(access_password().encode(),token.encode(),hashlib.sha256).hexdigest()
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def cookie_value(token, age): return f'matcare={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}'+('; Secure' if CLOUD else '')
+
+def cloud_init():
+    global _ready
+    if not CLOUD or _ready: return
+    with _ready_lock:
+        if _ready: return
+        checked_cloud_config()
+        with connect() as c:
+            schema=database_schema()
+            # The first deploy creates an isolated schema. A transaction lock prevents
+            # two concurrent functions from initializing or seeding it twice.
+            marker=c.execute('SELECT to_regclass(?)',(schema+'.matcare_meta',)).fetchone()[0]
+            if marker and c.execute('SELECT 1 FROM matcare_meta WHERE version=1').fetchone():
+                _ready=True
+                return
+            c.execute('BEGIN IMMEDIATE')
+            c.execute('CREATE SCHEMA IF NOT EXISTS "'+schema+'"')
+            c.execute('CREATE TABLE IF NOT EXISTS matcare_meta(version BIGINT PRIMARY KEY)')
+            if not c.execute('SELECT 1 FROM matcare_meta WHERE version=1').fetchone():
+                install_schema(c)
+                if os.getenv('MATCARE_DEMO')=='1':
+                    # Never insert fictitious data on top of existing data.
+                    if not any(c.execute('SELECT 1 FROM '+t+' LIMIT 1').fetchone() for t in FIELDS):
+                        seed(c)
+                c.execute('INSERT INTO matcare_meta(version) VALUES(1)')
+            c.commit()
+        _ready=True
+
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), clinic TEXT NOT NULL DEFAULT 'Matcare Odontologia', owner TEXT NOT NULL DEFAULT 'Dentista', daily_minutes INTEGER NOT NULL DEFAULT 480, weekdays TEXT NOT NULL DEFAULT '0,1,2,3,4', target INTEGER NOT NULL DEFAULT 1000000, opening_cash INTEGER NOT NULL DEFAULT 0, opening_date TEXT NOT NULL DEFAULT '2000-01-01', password_hash TEXT NOT NULL DEFAULT '');
 INSERT OR IGNORE INTO settings(id) VALUES(1);
@@ -20,6 +79,8 @@ CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, patient_id INTEGER NOT
 CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY, name TEXT NOT NULL, unit TEXT NOT NULL, quantity REAL NOT NULL, minimum REAL NOT NULL, unit_cost INTEGER NOT NULL, expiry TEXT DEFAULT '', supplier TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS equipment(id INTEGER PRIMARY KEY, name TEXT NOT NULL, acquisition TEXT DEFAULT '', value INTEGER NOT NULL, maintenance TEXT DEFAULT '', warranty TEXT DEFAULT '', notes TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY, patient_id INTEGER NOT NULL REFERENCES patients(id), day TEXT NOT NULL, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS login_gate(id INTEGER PRIMARY KEY CHECK(id=1), started REAL NOT NULL, attempts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, created TEXT NOT NULL, action TEXT NOT NULL, entity TEXT NOT NULL, entity_id INTEGER);
 '''
 FIELDS={
@@ -40,22 +101,27 @@ class ManagedConnection(sqlite3.Connection):
         try: return super().__exit__(*args)
         finally: self.close()
 
-def connect():
+def connect(readonly=False):
+    if CLOUD: return pgstore.PGConnection(database_url(),database_schema(),readonly=readonly)
     DB.parent.mkdir(parents=True,exist_ok=True)
     c=sqlite3.connect(DB,timeout=10,factory=ManagedConnection); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 
+def install_schema(c):
+    c.executescript(SCHEMA); extension.migrate(c); compliance.migrate(c)
+    c.executescript('''
+        CREATE INDEX IF NOT EXISTS matcare_appointments_day ON appointments(day);
+        CREATE INDEX IF NOT EXISTS matcare_cash_day ON cash(day);
+        CREATE INDEX IF NOT EXISTS matcare_obligations_due ON obligations(due);
+    ''')
+
 def init():
-    with connect() as c:
-        c.executescript(SCHEMA); extension.migrate(c); compliance.migrate(c)
-        c.executescript('''
-            CREATE INDEX IF NOT EXISTS matcare_appointments_day ON appointments(day);
-            CREATE INDEX IF NOT EXISTS matcare_cash_day ON cash(day);
-            CREATE INDEX IF NOT EXISTS matcare_obligations_due ON obligations(due);
-        ''')
+    if CLOUD: return cloud_init()
+    with connect() as c: install_schema(c)
     try: DB.chmod(0o600)
     except OSError: pass
 
-def today(): return dt.date.today()
+def today(): return dt.datetime.now(ZoneInfo('America/Sao_Paulo')).date() if CLOUD else dt.date.today()
+
 def parse_date(v):
     if not isinstance(v,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',v): raise Validation('Data inválida.')
     try: return dt.date.fromisoformat(v)
@@ -67,7 +133,7 @@ def shift_month(a,n):
     x=a.year*12+a.month-1+n; y,m=divmod(x,12); return dt.date(y,m+1,min(a.day,calendar.monthrange(y,m+1)[1]))
 def rows(c,t): return [dict(r) for r in c.execute(f'SELECT * FROM {t} ORDER BY id DESC')]
 def settings(c):
-    s=dict(c.execute('SELECT * FROM settings WHERE id=1').fetchone()); s.pop('password_hash'); return s
+    s=dict(c.execute('SELECT * FROM settings WHERE id=1').fetchone()); s.pop('password_hash'); s['storage']='postgres' if CLOUD else 'sqlite'; return s
 
 def validate(rule,v):
     if isinstance(rule,tuple):
@@ -160,14 +226,18 @@ def occurrences(e,a,b):
             n+=1; d=shift_month(first,n*step)
     return out
 
-def month_summary(c,m):
-    a,b=month_bounds(m); lo,hi=a.isoformat(),b.isoformat(); s=settings(c)
-    ap=[dict(x) for x in c.execute('SELECT * FROM appointments WHERE day BETWEEN ? AND ?',(lo,hi))]
+def finance_snapshot(c):
+    # One set of queries for all reporting months instead of 9 repeated DB round-trips.
+    return {'settings':settings(c),**{t:rows(c,t) for t in ('appointments','expenses','obligations','cash')}}
+
+def month_summary(c,m,snapshot=None):
+    a,b=month_bounds(m); lo,hi=a.isoformat(),b.isoformat(); s=snapshot['settings'] if snapshot is not None else settings(c)
+    ap=[x for x in snapshot['appointments'] if lo<=x['day']<=hi] if snapshot is not None else [dict(x) for x in c.execute('SELECT * FROM appointments WHERE day BETWEEN ? AND ?',(lo,hi))]
     done=[x for x in ap if x['status']=='completed']; planned=[x for x in ap if x['status']=='scheduled' and x['day']>=today().isoformat()]; overdue=[x for x in ap if x['status']=='scheduled' and x['day']<today().isoformat()]
     es=[]
-    for e in rows(c,'expenses'):
+    for e in (snapshot['expenses'] if snapshot is not None else rows(c,'expenses')):
         for d in occurrences(e,a,b): es.append({**e,'due':d})
-    for o in c.execute('SELECT * FROM obligations WHERE due BETWEEN ? AND ? AND amount>0',(lo,hi)):
+    for o in ([x for x in snapshot['obligations'] if lo<=x['due']<=hi and x['amount']>0] if snapshot is not None else c.execute('SELECT * FROM obligations WHERE due BETWEEN ? AND ? AND amount>0',(lo,hi))):
         es.append(dict(name=o['title'],category='Obrigações profissionais',kind='fixed',amount=o['amount'],due=o['due']))
     fixed=sum(x['amount'] for x in es if x['kind']=='fixed'); other=sum(x['amount'] for x in es if x['kind']=='variable'); obligations=fixed+other
     rev=sum(x['price'] for x in done); cost=sum(x['cost'] for x in done); cm=rev-cost
@@ -175,9 +245,9 @@ def month_summary(c,m):
     workdays=set(map(int,s['weekdays'].split(','))); days=[a+dt.timedelta(days=k) for k in range((b-a).days+1)]; capacity=sum(s['daily_minutes'] for d in days if d.weekday() in workdays); remaining_capacity=sum(s['daily_minutes'] for d in days if d>=today() and d.weekday() in workdays)
     occupied=sum(x['minutes'] for x in done+planned); future_occupied=sum(x['minutes'] for x in planned)+sum(x['minutes'] for x in done if x['day']>=today().isoformat())
     # Only recorded cash flows, never booked revenue or modeled costs.
-    cash=[dict(x) for x in c.execute('SELECT * FROM cash WHERE day BETWEEN ? AND ?',(max(lo,s['opening_date']),hi))]
+    cash=[x for x in snapshot['cash'] if max(lo,s['opening_date'])<=x['day']<=hi] if snapshot is not None else [dict(x) for x in c.execute('SELECT * FROM cash WHERE day BETWEEN ? AND ?',(max(lo,s['opening_date']),hi))]
     cin=sum(x['amount'] for x in cash if x['direction']=='in'); cout=sum(x['amount'] for x in cash if x['direction']=='out')
-    before=c.execute("SELECT COALESCE(SUM(CASE WHEN direction='in' THEN amount ELSE -amount END),0) FROM cash WHERE day>=? AND day<?",(s['opening_date'],lo)).fetchone()[0]
+    before=sum(x['amount'] if x['direction']=='in' else -x['amount'] for x in snapshot['cash'] if s['opening_date']<=x['day']<lo) if snapshot is not None else int(c.execute("SELECT COALESCE(SUM(CASE WHEN direction='in' THEN amount ELSE -amount END),0) FROM cash WHERE day>=? AND day<?",(s['opening_date'],lo)).fetchone()[0])
     balance=s['opening_cash']+before+cin-cout if hi>=s['opening_date'] else None
     realized_by_day={}; scheduled_by_day={}
     for x in done: realized_by_day[x['day']]=realized_by_day.get(x['day'],0)+x['price']-x['cost']
@@ -196,7 +266,7 @@ def month_summary(c,m):
     mix={}
     for x in done:
         r=mix.setdefault(x['procedure_id'],{'procedure_id':x['procedure_id'],'count':0,'revenue':0,'margin':0,'minutes':0}); r['count']+=1; r['revenue']+=x['price']; r['margin']+=x['price']-x['cost']; r['minutes']+=x['minutes']
-    return dict(month=m,revenue=rev,direct_cost=cost,margin=cm,fixed=fixed,other=other,obligations=obligations,result=cm-obligations,forecast_revenue=forecast_rev,forecast_result=forecast_cm-obligations,forecast_margin=forecast_cm,remaining=max(0,obligations-cm),target_remaining=max(0,obligations+s['target']-cm),break_day=break_day,estimate_day=estimate_day,completed=len(done),scheduled=len(planned),overdue=len(overdue),no_show=sum(x['status']=='no_show' for x in ap),cancelled=sum(x['status']=='cancelled' for x in ap),capacity=capacity,occupied=occupied,remaining_capacity=max(0,remaining_capacity-future_occupied),cash_in=cin,cash_out=cout,cash_balance=balance,expenses=sorted(es,key=lambda x:x['due']),series=series,mix=list(mix.values()))
+    return dict(month=m,revenue=rev,direct_cost=cost,margin=cm,fixed=fixed,other=other,obligations=obligations,result=cm-obligations,forecast_revenue=forecast_rev,forecast_result=forecast_cm-obligations,forecast_margin=forecast_cm,remaining=max(0,obligations-cm),target_remaining=max(0,obligations+s['target']-cm),break_day=break_day,estimate_day=estimate_day,completed=len(done),scheduled=len(planned),overdue=len(overdue),no_show=sum(x['status']=='no_show' for x in ap),cancelled=sum(x['status']=='cancelled' for x in ap),capacity=capacity,occupied=occupied,remaining_capacity=max(0,remaining_capacity-future_occupied),cash_in=cin,cash_out=cout,cash_balance=balance,expenses=sorted(es,key=lambda x:x['due']),series=series,mix=[mix[k] for k in sorted(mix)])
 
 def full_state(c):
     return {**{t:rows(c,t) for t in FIELDS},'settings':settings(c),'today':today().isoformat(),
@@ -221,9 +291,9 @@ def dashboard_payload(c,m):
     return {'state':partial,'summary':month_summary(c,m)}
 
 def reports_payload(c,m):
-    a,_=month_bounds(m)
-    return {'forecasts':[month_summary(c,shift_month(a,i).strftime('%Y-%m')) for i in range(6)],
-            'history':[month_summary(c,shift_month(a,-i).strftime('%Y-%m')) for i in (3,2,1)]}
+    a,_=month_bounds(m); snap=finance_snapshot(c)
+    return {'forecasts':[month_summary(c,shift_month(a,i).strftime('%Y-%m'),snap) for i in range(6)],
+            'history':[month_summary(c,shift_month(a,-i).strftime('%Y-%m'),snap) for i in (3,2,1)]}
 
 def hash_password(p,salt=None):
     salt=salt or secrets.token_hex(16); digest=hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),600000).hex(); return salt+':'+digest
@@ -231,21 +301,22 @@ def hash_password(p,salt=None):
 def seed(c):
     if c.execute('SELECT COUNT(*) FROM procedures').fetchone()[0]: raise Validation('Demonstração disponível apenas em banco sem procedimentos.')
     now=today(); m=now.replace(day=1); end=shift_month(m,1)-dt.timedelta(days=1)
-    for name,price,cost,mins in [('Consulta',15000,2000,30),('Limpeza',20000,4000,45),('Restauração',30000,9000,45),('Clareamento',90000,25000,60),('Canal',120000,40000,120),('Implante',350000,160000,180)]: c.execute('INSERT INTO procedures(name,price,cost,minutes) VALUES(?,?,?,?)',(name,price,cost,mins))
-    for name in ['Paciente fictício A','Paciente fictício B','Paciente fictício C','Paciente fictício D']: c.execute('INSERT INTO patients(name) VALUES(?)',(name,))
+    procedures=[]; patients=[]
+    for name,price,cost,mins in [('Consulta',15000,2000,30),('Limpeza',20000,4000,45),('Restauração',30000,9000,45),('Clareamento',90000,25000,60),('Canal',120000,40000,120),('Implante',350000,160000,180)]: procedures.append(c.execute('INSERT INTO procedures(name,price,cost,minutes) VALUES(?,?,?,?)',(name,price,cost,mins)).lastrowid)
+    for name in ['Paciente fictício A','Paciente fictício B','Paciente fictício C','Paciente fictício D']: patients.append(c.execute('INSERT INTO patients(name) VALUES(?)',(name,)).lastrowid)
     for name,cat,value in [('Aluguel','Estrutura',250000),('Energia e água','Utilidades',65000),('Pró-labore','Pessoal',500000),('Contabilidade','Administrativo',50000)]: c.execute("INSERT INTO expenses(name,category,kind,amount,frequency,start) VALUES(?,?,'fixed',?,'monthly',?)",(name,cat,value,m.isoformat()))
     for k in range(min(8,now.day)):
-        day=m+dt.timedelta(days=k); p=c.execute('SELECT * FROM procedures WHERE id=?',(k%6+1,)).fetchone(); pid=k%4+1
+        day=m+dt.timedelta(days=k); p=c.execute('SELECT * FROM procedures WHERE id=?',(procedures[k%6],)).fetchone(); pid=patients[k%4]
         c.execute("INSERT INTO appointments(patient_id,procedure_id,day,start,minutes,price,cost,status) VALUES(?,?,?,?,?,?,?,'completed')",(pid,p['id'],day.isoformat(),'09:00',p['minutes'],p['price'],p['cost']))
     for k in range(1, min(6,(end-now).days)+1):
-        p=c.execute('SELECT * FROM procedures WHERE id=?',(k%6+1,)).fetchone(); c.execute("INSERT INTO appointments(patient_id,procedure_id,day,start,minutes,price,cost,status) VALUES(?,?,?,?,?,?,?,'scheduled')",(k%4+1,p['id'],(now+dt.timedelta(days=k)).isoformat(),'10:00',p['minutes'],p['price'],p['cost']))
+        p=c.execute('SELECT * FROM procedures WHERE id=?',(procedures[k%6],)).fetchone(); c.execute("INSERT INTO appointments(patient_id,procedure_id,day,start,minutes,price,cost,status) VALUES(?,?,?,?,?,?,?,'scheduled')",(patients[k%4],p['id'],(now+dt.timedelta(days=k)).isoformat(),'10:00',p['minutes'],p['price'],p['cost']))
     c.execute("INSERT INTO stock(name,unit,quantity,minimum,unit_cost) VALUES('Luvas','un',80,100,45),('Resina','un',5,2,8500)")
-    c.execute("INSERT INTO quotes(patient_id,description,amount,day,status) VALUES(1,'Orçamento demonstrativo',120000,?,'pending')",(now.isoformat(),))
+    c.execute("INSERT INTO quotes(patient_id,description,amount,day,status) VALUES(?,'Orçamento demonstrativo',120000,?,'pending')",(patients[0],now.isoformat(),))
     c.execute('UPDATE procedures SET base_cost=cost'); c.execute('UPDATE appointments SET base_cost=cost')
     audit(c,'seed','demo')
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='Matcare/1.3'
+    server_version='Matcare/1.5'
     def log_message(self,fmt,*args): pass
     def send_data(self,data,status=200,ctype='application/json; charset=utf-8',headers=None):
         if not isinstance(data,bytes): data=json.dumps(data,ensure_ascii=False,allow_nan=False).encode()
@@ -263,22 +334,32 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(p,dict): raise ValueError()
             return p
         except (ValueError,UnicodeError): raise Validation('Corpo da requisição inválido.')
-    def session(self):
-        cookie=self.headers.get('Cookie',''); match=re.search(r'(?:^|;\s*)matcare=([a-f0-9]+)',cookie)
+    def session(self,c):
+        match=re.search(r'(?:^|;\s*)matcare=([a-f0-9]{64})(?:;|$)',self.headers.get('Cookie',''))
         if not match: return None
-        key=match.group(1)
-        with LOCK:
-            s=SESSIONS.get(key)
-            if s and s['expires']>time.time(): return key,s
-            SESSIONS.pop(key,None)
-        return None
-    def new_session(self):
-        key=secrets.token_hex(32); csrf=secrets.token_hex(32)
-        with LOCK:
-            for k in list(SESSIONS):
-                if SESSIONS[k]['expires']<=time.time(): del SESSIONS[k]
-            SESSIONS[key]={'csrf':csrf,'expires':time.time()+SESSION_TTL}
-        self.send_data({'csrf':csrf},headers={'Set-Cookie':f'matcare={key}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}'})
+        key=session_key(match.group(1))
+        entry=c.execute('SELECT csrf,expires FROM sessions WHERE token_hash=? AND expires>?',(key,time.time())).fetchone()
+        return (key,entry) if entry else None
+    def new_session(self,c):
+        token=secrets.token_hex(32); csrf=secrets.token_hex(32)
+        c.execute('DELETE FROM sessions WHERE expires<=?',(time.time(),))
+        c.execute('INSERT INTO sessions VALUES(?,?,?)',(session_key(token),csrf,time.time()+SESSION_TTL))
+        c.commit()
+        self.send_data({'csrf':csrf},headers={'Set-Cookie':cookie_value(token,SESSION_TTL)})
+    def allow_login(self,c):
+        # Bound password hash work with a persistent single-account rate limit.
+        if not CLOUD: return True
+        now=time.time()
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute('SELECT started,attempts FROM login_gate WHERE id=1').fetchone()
+        if row and now-row['started']<60:
+            if row['attempts']>=10:
+                c.rollback(); return False
+            c.execute('UPDATE login_gate SET attempts=attempts+1 WHERE id=1')
+        else:
+            c.execute('INSERT OR REPLACE INTO login_gate VALUES(1,?,1)',(now,))
+        c.commit()
+        return True
     def do_GET(self): self.dispatch('GET')
     def do_POST(self): self.dispatch('POST')
     def do_PUT(self): self.dispatch('PUT')
@@ -286,19 +367,37 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self,method):
         self.started=time.perf_counter()
         u=urlparse(self.path); path=u.path; q=parse_qs(u.query)
+        if path=='/api/matcare':
+            route=q.get('route',[''])[0]
+            if re.fullmatch(r'[a-z]+(?:/\d+)?',route): path='/api/'+route
         try:
-            # Localhost only; mitigate DNS rebinding and cross-site requests.
-            if self.headers.get('Host','').split(':')[0] not in ('localhost','127.0.0.1'): return self.send_data({'error':'Acesso local apenas.'},403)
-            if method!='GET' and self.headers.get('Origin') not in (None,'http://'+self.headers.get('Host','')): return self.send_data({'error':'Origem não autorizada.'},403)
+            host=self.headers.get('Host','').lower()
+            origin=self.headers.get('Origin')
+            if CLOUD:
+                origins=allowed_origins()
+                if host.split(':')[0] not in {urlparse(o).hostname for o in origins}: return self.send_data({'error':'Domínio não autorizado.'},403)
+                if method!='GET' and origin!='https://'+host: return self.send_data({'error':'Origem não autorizada.'},403)
+            else:
+                if host.split(':')[0] not in ('localhost','127.0.0.1'): return self.send_data({'error':'Acesso local apenas.'},403)
+                if method!='GET' and origin not in (None,'http://'+host): return self.send_data({'error':'Origem não autorizada.'},403)
             if method=='GET' and path in ('/','/app.js','/style.css','/favicon.svg'):
                 name={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg'}[path]; typ={'/':'text/html','/app.js':'text/javascript','/style.css':'text/css','/favicon.svg':'image/svg+xml'}[path]; return self.send_data((ROOT/'static'/name).read_bytes(),ctype=typ+'; charset=utf-8')
-            with connect() as c:
-                stored=c.execute('SELECT password_hash FROM settings WHERE id=1').fetchone()[0]; sess=self.session()
+            if CLOUD:
+                try: checked_cloud_config()
+                except (RuntimeError,ValueError) as e: return self.send_data({'error':str(e)},503)
+                if path=='/api/session' and method=='GET' and not re.search(r'(?:^|;\s*)matcare=[a-f0-9]{64}(?:;|$)',self.headers.get('Cookie','')):
+                    return self.send_data({'configured':True,'authenticated':False,'csrf':None})
+                if path=='/api/setup': return self.send_data({'error':'Configuração inicial administrada pelo servidor.'},403)
+                cloud_init()
+            with connect(readonly=method=='GET') as c:
+                stored=access_password() if CLOUD else c.execute('SELECT password_hash FROM settings WHERE id=1').fetchone()[0]
+                sess=self.session(c)
                 if path=='/api/session' and method=='GET': return self.send_data({'configured':bool(stored),'authenticated':bool(sess),'csrf':sess[1]['csrf'] if sess else None})
                 if path in ('/api/setup','/api/login') and method=='POST':
                     p=self.body(); password=p.get('password','')
                     if not isinstance(password,str) or len(password)>256: raise Validation('Senha inválida.')
                     if path.endswith('setup'):
+                        if CLOUD: return self.send_data({'error':'Configuração inicial administrada pelo servidor.'},403)
                         if stored: raise Validation('Conta já configurada.')
                         if len(password)<10: raise Validation('Escolha uma senha de pelo menos 10 caracteres.')
                         c.execute('BEGIN IMMEDIATE')
@@ -307,13 +406,19 @@ class Handler(BaseHTTPRequestHandler):
                         if os.environ.get('MATCARE_DEMO')=='1' and DB.resolve()!=(ROOT/'data'/'matcare.sqlite3').resolve(): seed(c)
                         c.commit()
                     else:
-                        if not stored or not hmac.compare_digest(hash_password(password,stored.split(':')[0]),stored): return self.send_data({'error':'Senha incorreta.'},401)
-                    return self.new_session()
+                        if not self.allow_login(c): return self.send_data({'error':'Muitas tentativas. Aguarde um minuto.'},429,headers={'Retry-After':'60'})
+                        if CLOUD:
+                            valid=hmac.compare_digest(password.encode(),stored.encode())
+                        else:
+                            valid=bool(stored) and hmac.compare_digest(hash_password(password,stored.split(':')[0]),stored)
+                        if not valid: return self.send_data({'error':'Senha incorreta.'},401)
+                    if CLOUD: c.execute('DELETE FROM login_gate WHERE id=1')
+                    return self.new_session(c)
                 if not sess: return self.send_data({'error':'Entre para continuar.'},401)
                 if method!='GET' and not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),sess[1]['csrf']): return self.send_data({'error':'Sessão inválida.'},403)
                 if path=='/api/logout' and method=='POST':
-                    with LOCK: SESSIONS.pop(sess[0],None)
-                    return self.send_data({'ok':True},headers={'Set-Cookie':'matcare=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'})
+                    c.execute('DELETE FROM sessions WHERE token_hash=?',(sess[0],)); c.commit()
+                    return self.send_data({'ok':True},headers={'Set-Cookie':cookie_value('',0)})
                 if path=='/api/state' and method=='GET': return self.send_data(full_state(c))
                 if path in ('/api/dashboard','/api/workspace','/api/reports') and method=='GET':
                     m=q.get('month',[today().strftime('%Y-%m')])[0]
@@ -339,8 +444,12 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/settings' and method=='PUT':
                     p=self.body(); d={k:validate(r,p.get(k)) for k,r in {'clinic':'text','owner':'text','daily_minutes':'minutes','target':'money','opening_cash':'money','opening_date':'date'}.items()}; w=p.get('weekdays','')
                     if not isinstance(w,str) or not re.fullmatch(r'[0-6](,[0-6])*',w): raise Validation('Selecione pelo menos um dia útil.')
-                    d['weekdays']=','.join(sorted(set(w.split(',')))); c.execute('UPDATE settings SET '+','.join(k+'=?' for k in d)+' WHERE id=1',tuple(d.values())); audit(c,'update','settings',1); c.commit(); return self.send_data({'ok':True})
+                    d['weekdays']=','.join(sorted(set(w.split(',')))); c.execute('BEGIN IMMEDIATE'); c.execute('UPDATE settings SET '+','.join(k+'=?' for k in d)+' WHERE id=1',tuple(d.values())); audit(c,'update','settings',1); c.commit(); return self.send_data({'ok':True})
                 if path=='/api/backup' and method=='GET':
+                    if CLOUD:
+                        tables=(*FIELDS,'procedure_materials','appointment_materials','stock_movements','contact_log','fiscal_documents','obligations','professional_profile','audit')
+                        snap={'version':1,'exported_at':dt.datetime.now(dt.timezone.utc).isoformat(),'settings':settings(c),**{t:[dict(r) for r in c.execute('SELECT * FROM '+t)] for t in tables}}
+                        return self.send_data(snap,headers={'Content-Disposition':'attachment; filename="matcare-export.json"'})
                     import tempfile
                     with tempfile.TemporaryDirectory() as tmp:
                         f=Path(tmp)/'backup.sqlite3'; dest=sqlite3.connect(f); c.backup(dest); dest.close(); return self.send_data(f.read_bytes(),ctype='application/octet-stream',headers={'Content-Disposition':'attachment; filename="matcare-backup.sqlite3"'})
@@ -360,11 +469,14 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,OverflowError): self.send_data({'error':'Dados inválidos.'},400)
         except (BrokenPipeError,ConnectionResetError): pass
         except Exception:
-            import traceback; traceback.print_exc(); self.send_data({'error':'Erro interno. Consulte o terminal.'},500)
+            import traceback
+            if CLOUD: print('Matcare: falha interna em '+path+' ('+type(__import__('sys').exc_info()[1]).__name__+')',flush=True)
+            else: traceback.print_exc()
+            self.send_data({'error':'Erro de servidor. Confira a configuração do Matcare e tente novamente.'},500)
 
 def main():
-    p=argparse.ArgumentParser(description='Matcare ERP local'); p.add_argument('--port',type=int,default=8765); p.add_argument('--no-browser',action='store_true'); args=p.parse_args(); init(); server=ThreadingHTTPServer(('127.0.0.1',args.port),Handler); url=f'http://127.0.0.1:{args.port}'; print('Matcare disponível em',url,'\nBanco:',DB,'\nCtrl+C para encerrar.',flush=True)
-    if not args.no_browser: threading.Timer(.5,lambda:webbrowser.open(url)).start()
+    p=argparse.ArgumentParser(description='Matcare ERP'); p.add_argument('--port',type=int,default=int(os.getenv('PORT','8765')) if CLOUD else 8765); p.add_argument('--no-browser',action='store_true'); args=p.parse_args(); init(); host='0.0.0.0' if CLOUD else '127.0.0.1'; server=ThreadingHTTPServer((host,args.port),Handler); url=f'http://{host}:{args.port}'; print('Matcare disponível em',url,'\nBanco:',DB,'\nCtrl+C para encerrar.',flush=True)
+    if not CLOUD and not args.no_browser: threading.Timer(.5,lambda:webbrowser.open(url)).start()
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally: server.server_close()
